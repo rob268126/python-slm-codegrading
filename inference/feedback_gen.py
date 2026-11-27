@@ -130,6 +130,9 @@ _PRAISE_ONLY_RE = re.compile(
     r"không (?:có|phát hiện|tìm thấy|thấy) lỗi|đúng (?:hết|toàn bộ|tất cả)|hoàn toàn (?:đúng|chính xác)|^\W*tốt\W*$",
     re.IGNORECASE,
 )
+_FIX_HINT_RE = re.compile(r";?\s*did you mean [^;?]*\?|\s*\(maybe you meant[^)]*\)|;?\s*suggested alternative[^;]*",
+                          re.IGNORECASE)
+_SENT_END = (".", "!", "?", "…", ")")
 _LEAD_RE = re.compile(r"^\s*[-*•]?\s*(?:nhận xét|phản hồi|chẩn đoán|feedback)\s*:\s*", re.IGNORECASE)
 _COPY_RATIO = 0.6
 
@@ -150,7 +153,10 @@ def _compile_errors(compile_log: str, limit: int = 2) -> List[str]:
         found = [m.strip() for m in _GENERIC_ERR_RE.findall(compile_log or "")]
     unique: List[str] = []
     for item in found:
-        item = _one_line(re.sub(r"\s*\[-[\w=+-]+\]\s*$", "", item), 140)
+        item = re.sub(r"\s*\[-[\w=+-]+\]\s*$", "", item)
+        # Bỏ phần compiler gợi ý cách sửa (Level 1-2 cấm nêu cách sửa): "did you mean ‘x’?", "(maybe you meant ...)"
+        item = _FIX_HINT_RE.sub("", item).rstrip(" ;,")
+        item = _one_line(item, 140)
         if item not in unique:
             unique.append(item)
     return unique[:limit]
@@ -270,6 +276,15 @@ class FeedbackGenerator:
         if len(text) > 400:
             cut = text[:400].rfind(".")
             text = text[: cut + 1] if cut > 50 else ""
+        # Câu bị cắt giữa chừng (hết token) hoặc kết thúc bằng ":" (vd. "... Problem 2. Cụ thể:")
+        # -> chỉ giữ phần đến hết câu hoàn chỉnh cuối cùng.
+        if text.endswith((":", ",", ";", "-")) or len(text) >= 300 and not text.endswith(_SENT_END):
+            cut = max(text.rfind(". "), text.rfind("! "), text.rfind("? "))
+            text = text[: cut + 1] if cut >= 15 else ""
+        elif text and not text.endswith(_SENT_END):
+            text += "."  # câu ngắn, chỉ thiếu dấu chấm cuối
+        if text and re.search(r"(?:cụ thể|như sau|bao gồm|gồm)\s*[:.]?\s*$", text, re.IGNORECASE):
+            text = ""
         if len(text) < 15 or not _VIET_RE.search(text) or _CODE_RE.search(text):
             return ""
         if level <= 2 and _FIX_RE.search(text):
@@ -320,7 +335,8 @@ class FeedbackGenerator:
         parts = list(evidence)
         if diagnosis:
             parts.append(diagnosis)
-        else:
+        if not diagnosis or len(diagnosis) < 60:
+            # Không có / chỉ có câu chẩn đoán rất ngắn (thường chỉ nêu vị trí) -> bổ sung nguyên nhân theo nhãn
             parts += [_CAUSE[l] for l in labels if not (l == LABEL_COMPILE and evidence)][:2]
         if level >= 3 and not (diagnosis and level == 3 and _FIX_RE.search(diagnosis)):
             parts += [_HINT[l] for l in labels][:2]

@@ -55,6 +55,10 @@ from sandbox.cpp_compiler import find_gcc
 ###########################################################################
 def auto_sync_kaggle_dataset(local_path: str) -> str:
     """Tự đồng bộ dataset từ Kaggle về thư mục local."""
+    # 0. --dataset đã trỏ tới thư mục có dữ liệu -> dùng đúng thư mục đó (không âm thầm đổi sang mount khác,
+    #    có thể là version cũ thiếu private_test).
+    if os.path.isdir(local_path) and os.listdir(local_path):
+        return local_path
     # 1. kaggle -> /kaggle/input/
     if os.path.exists("/kaggle/input"):
         kaggle_mount_path = f"/kaggle/input/{KAGGLE_DATASET_HANDLE.split('/')[-1]}"
