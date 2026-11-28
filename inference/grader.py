@@ -24,6 +24,7 @@ from core.schema import (
     LABEL_COMPILE,
     LABEL_EDGE,
     LABEL_FUNCTION,
+    LABEL_HARDCODE,
     LABEL_IO,
     LABEL_LOGIC,
     LABEL_LOOP,
@@ -33,7 +34,7 @@ from core.schema import (
     Rubric,
     normalize_labels,
 )
-from inference.static_rules import pointer_loop_without_advance, static_labels
+from inference.static_rules import pointer_loop_without_advance, prints_without_input, static_labels
 from sandbox.cpp_compiler import compile_cpp
 from sandbox.differential import filter_exam_reports, summarize_report
 
@@ -60,9 +61,13 @@ class LLMJudgeResponse(BaseModel):
         return data
 
 
-# Nhãn bị chặn ở output: "Lỗi edge case" có 0/32 mẫu train (nhãn suy biến). Đoán nhãn không có trong gold
-# chỉ tạo false positive -> kéo F1 của chính nhãn đó và micro-F1 xuống.
-SUPPRESSED_LABELS = {LABEL_EDGE}
+# Không chặn nhãn nào. Trước đây chặn "Lỗi edge case" vì 0/32 mẫu train có nhãn này, nhưng macro-F1
+# (sklearn, zero_division=0) cho nhãn không được dự đoán F1 = 0 dù gold có hay không: chặn hẳn một nhãn
+# chỉ có thể làm macro-F1 giảm khi tập public/private (đề khác train) có nhãn đó.
+SUPPRESSED_LABELS: set = set()
+
+# Bài qua phần lớn test (>= 75%) nhưng trượt vài test -> thường là thiếu xử lý trường hợp biên.
+EDGE_PASS_RATE = 0.75
 
 # Giảng viên chấm đề single_problem theo vài "rubric mẫu" rời rạc (train EX02, 17/17 bài khớp một mẫu dưới đây):
 #   đúng hết = 10, chỉ sai định dạng = 9, sai một phần = 7 (logic 2, edge 1), chưa xong/sai hết = 2-3,
@@ -88,7 +93,7 @@ def snap_single_rubric(rubric) -> None:
         setattr(rubric, d, v)
 
 
-def apply_test_evidence(rubric, errors: List[str], report) -> List[str]:
+def apply_test_evidence(rubric, errors: List[str], report, code: str = "") -> List[str]:
     """Ghi đè rubric single_problem theo kết quả test thực thi, ánh xạ thẳng về rubric mẫu của giảng viên.
 
     Dùng pass-rate "lỏng" (đúng đáp án, bỏ qua lời nhắc/hoa-thường) cho logic để lỗi định dạng không kéo theo
@@ -125,6 +130,14 @@ def apply_test_evidence(rubric, errors: List[str], report) -> List[str]:
     if timeouts:
         # Input sinh tự động đều nhỏ (< 300 ký tự) -> timeout gần như chắc chắn là vòng lặp vô hạn.
         errors.append(LABEL_LOOP)
+
+    # Nhãn bổ sung từ hành vi chạy test (chỉ thêm nhãn, không đổi rubric):
+    if 0 < rate < 1.0 and rate >= EDGE_PASS_RATE and not timeouts:
+        errors.append(LABEL_EDGE)  # đúng đa số test, sai ở vài trường hợp
+    if stats.get("crashes"):
+        errors.append(LABEL_ARRAY)  # segfault khi chạy: thường do truy cập mảng/chuỗi ngoài phạm vi
+    if rate < 1.0 and code and prints_without_input(code):
+        errors.append(LABEL_HARDCODE)  # không đọc input mà vẫn in kết quả
     return errors
 
 
@@ -145,6 +158,59 @@ def apply_infinite_loop_policy(res: GradingResult) -> None:
 # chấm mẫu này + nhãn "Lỗi hàm" (câu tiên quyết hỏng -> không chấm các câu sau).
 MULTI_P1_EXCEPTION_RUBRIC = {"compilable": 1, "io_format": 0, "logic": 0, "edge_case": 0,
                              "complexity": 0, "code_quality": 0}
+
+
+# Rubric theo tổng điểm cho đề multi_problem, bám các mẫu giảng viên chấm trong train EX01
+# (10: S115, 9: S102/S104/S112, 8: S101, 6: S108, 2: S106/S107, 1: S105/S113/S114); các mức còn lại nội suy
+# bằng cách bớt dần logic -> edge_case -> complexity -> code_quality.
+MULTI_TOTAL_RUBRIC = {
+    10: (1, 1, 4, 2, 1, 1), 9: (1, 1, 3, 2, 1, 1), 8: (1, 1, 2, 2, 1, 1), 7: (1, 1, 2, 1, 1, 1),
+    6: (1, 1, 1, 1, 1, 1), 5: (1, 1, 1, 0, 1, 1), 4: (1, 1, 0, 0, 1, 1), 3: (1, 1, 0, 0, 0, 1),
+    2: (1, 1, 0, 0, 0, 0), 1: (1, 0, 0, 0, 0, 0),
+}
+_FAILED = ("wrong", "crash", "timeout", "missing")
+
+
+def _set_multi_total(res: GradingResult, total: int) -> None:
+    total = max(1, min(10, int(total)))  # biên dịch được -> tối thiểu compilable = 1
+    for d, v in zip(RUBRIC_DIMS, MULTI_TOTAL_RUBRIC[total]):
+        setattr(res.rubric, d, v)
+
+
+def apply_problem_scores(res: GradingResult, report, problems) -> None:
+    """Chấm đề multi_problem theo kết quả chạy thử từng câu + điểm tối đa từng câu trong exams.json.
+
+    A. Câu tiên quyết (P1) không đạt và các câu sau bỏ trống, hoặc không làm câu nào -> 1 điểm
+       (quy định "P1 sai thì không chấm P2-P4"; train EX01-S105/S113/S114 đều 1 điểm).
+    B. Mọi câu đều đúng -> 10 điểm (train S115).
+    C. Còn lại: giữ điểm LLM nhưng không vượt quá 10 - tổng điểm câu bỏ trống - 1 điểm mỗi câu sai/crash
+       (câu không làm thì không có điểm; train S102, S104 sai 1 câu -> 9).
+    Chỉ dùng khi biết điểm tối đa của mọi câu; đề thiếu thông tin giữ nguyên cách chấm cũ.
+    """
+    if not report or not problems:
+        return
+    max_score = {p.get("pid"): p.get("max_score") for p in problems}
+    if any(not isinstance(max_score.get(r["pid"]), (int, float)) for r in report):
+        return
+    verdicts = [r["verdict"] for r in report]
+    if any(v == "timeout" for v in verdicts):
+        return  # đã có chính sách lặp vô hạn riêng
+    first, rest = verdicts[0], verdicts[1:]
+    if all(v == "missing" for v in verdicts) or (first in _FAILED and all(v == "missing" for v in rest)):
+        _set_multi_total(res, 1)
+        return
+    if first != "ok":
+        return  # P1 sai nhưng có làm câu sau: giảng viên chấm không nhất quán (train S108/S110/S112) -> giữ LLM
+    if all(v == "ok" for v in verdicts):
+        _set_multi_total(res, 10)  # đúng mọi câu (train EX01-S115)
+        return
+    # Kết quả chạy thử chỉ dùng làm mức trần (không nâng điểm LLM): câu bỏ trống mất trọn điểm,
+    # câu sai/crash mất ít nhất 1 điểm (train S102/S104: sai 1 câu -> 9).
+    missing_pts = sum(max_score[r["pid"]] for r in report if r["verdict"] == "missing")
+    failed = sum(1 for v in verdicts if v in ("wrong", "crash"))
+    cap = round(10 - missing_pts - failed)
+    if res.rubric.total_score > cap:
+        _set_multi_total(res, cap)
 
 
 def apply_problem_report(res: GradingResult, report) -> None:
@@ -347,10 +413,11 @@ class CppGrader:
         """Bước cuối chung: bằng chứng test -> rubric mẫu (single_problem), chặn nhãn suy biến, đồng bộ tổng."""
         compiled = bool(res.rubric.compilable)
         if compiled and sub.test_report:
-            res.taxonomy_error = apply_test_evidence(res.rubric, res.taxonomy_error, sub.test_report)
+            res.taxonomy_error = apply_test_evidence(res.rubric, res.taxonomy_error, sub.test_report, sub.code)
         elif compiled and not sub.is_multi_problem:
             snap_single_rubric(res.rubric)
         elif compiled and sub.is_multi_problem:
+            apply_problem_scores(res, sub.problem_report, sub.problems)
             apply_problem_report(res, sub.problem_report)
             if pointer_loop_without_advance(sub.code):
                 apply_infinite_loop_policy(res)

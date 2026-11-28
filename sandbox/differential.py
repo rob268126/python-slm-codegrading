@@ -228,6 +228,8 @@ class DifferentialTester:
                     "passed": exact,
                     "lenient_passed": exact or ((not r["timed_out"]) and lenient_match(actual, exp, vocab)),
                     "timed_out": r["timed_out"],
+                    # Kết thúc bởi tín hiệu (segfault, abort...) -> returncode âm trên Linux/Kaggle
+                    "crashed": (not r["timed_out"]) and isinstance(r["returncode"], int) and r["returncode"] < 0,
                 })
         return report
 
@@ -282,4 +284,5 @@ def summarize_report(report: Optional[List[dict]]) -> Optional[dict]:
         "rate": passed / total,
         "lenient_rate": lenient / total,
         "timeouts": sum(1 for t in report if t.get("timed_out")),
+        "crashes": sum(1 for t in report if t.get("crashed")),
     }

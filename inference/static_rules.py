@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Set
 
-from core.schema import LABEL_ARRAY, LABEL_HARDCODE, LABEL_LOOP
+from core.schema import LABEL_ARRAY, LABEL_HARDCODE, LABEL_LOOP, LABEL_STYLE
 
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _STRING_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
@@ -167,6 +167,31 @@ def hardcoded_data(code: str) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Lỗi style: nộp kèm nhiều code bị comment (train EX02-S214 "nộp phiên bản bị comment hết cả bài").
+# ---------------------------------------------------------------------------
+_CODE_IN_COMMENT_RE = re.compile(r"[;{}]|\b(?:cout|cin|for|while|if|return|int|string)\b")
+
+
+def commented_out_code(code: str, min_lines: int = 5, min_ratio: float = 0.25) -> bool:
+    lines = [l.strip() for l in (code or "").splitlines() if l.strip()]
+    if not lines:
+        return False
+    commented = [l for l in lines if l.startswith("//") and _CODE_IN_COMMENT_RE.search(l[2:])]
+    return len(commented) >= min_lines and len(commented) / len(lines) >= min_ratio
+
+
+_INPUT_RE = re.compile(r"\b(?:cin|scanf|getline|gets|fgets|getchar|fscanf|ifstream|fstream|freopen|fopen)\b")
+_OUTPUT_RE = re.compile(r"\b(?:cout|printf|puts|putchar)\b")
+
+
+def prints_without_input(code: str) -> bool:
+    """Đề single_problem đọc stdin nhưng chương trình không đọc gì mà vẫn in kết quả -> in giá trị gán sẵn.
+    Bài bị comment hết (không còn lệnh in) không tính ở đây (đã là Lỗi style)."""
+    text = _strip_strings(strip_comments(code))
+    return bool(_OUTPUT_RE.search(text)) and not _INPUT_RE.search(text)
+
+
 def static_labels(code: str, is_multi_problem: bool) -> List[str]:
     """Nhãn taxonomy bắt được bằng phân tích tĩnh (không phụ thuộc compiler/LLM)."""
     if not (code or "").strip():
@@ -178,4 +203,6 @@ def static_labels(code: str, is_multi_problem: bool) -> List[str]:
         labels.append(LABEL_ARRAY)
     if is_multi_problem and hardcoded_data(code):
         labels.append(LABEL_HARDCODE)
+    if commented_out_code(code):
+        labels.append(LABEL_STYLE)
     return labels
